@@ -113,3 +113,54 @@ tests:
             mountPath: /etc/ssl/certs/registry-root.pem
             subPath: registry-root.pem
             name: certificates
+  # Regression guard (reviewer feedback): when BOTH registry TLS and signing
+  # roots are enabled AND the user has set manager.volumeMounts/volumes to empty
+  # lists, the template must still render valid YAML. Previously `toYaml []`
+  # emitted a bare `[]` immediately followed by the signing-root list item, which
+  # is invalid YAML and failed to parse. helm-unittest fails the case if the
+  # template errors, so these cases are the regression guard; the length/contains
+  # asserts pin the expected single (signing-root) entry.
+  - it: renders valid volumeMounts/volumes when TLS+signing enabled and manager lists are empty
+    set:
+      registry.tls.enabled: true
+      manager.signingRootCerts.enabled: true
+      manager.signingRootCerts.secretName: my-truststore
+      manager.volumeMounts: []
+      manager.volumes: []
+    asserts:
+      - lengthEqual:
+          path: spec.template.spec.containers[0].volumeMounts
+          count: 1
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: signing-root-certs
+            mountPath: "/etc/ocm/trust"
+            readOnly: true
+      - lengthEqual:
+          path: spec.template.spec.volumes
+          count: 1
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: signing-root-certs
+            secret:
+              secretName: my-truststore
+              items:
+                - key: roots.pem
+                  path: roots.pem
+  - it: renders no volumeMounts/volumes when only TLS enabled but its lists are empty
+    set:
+      registry.tls.enabled: true
+      manager.signingRootCerts.enabled: false
+      manager.volumeMounts: []
+      manager.volumes: []
+    asserts:
+      # No volume sources at all -> the keys must be omitted entirely (not an
+      # empty `volumeMounts: []`/`volumes: []` followed by nothing, and not a
+      # bare key with a null value). Rendering must succeed (helm-unittest fails
+      # on a template error).
+      - notExists:
+          path: spec.template.spec.containers[0].volumeMounts
+      - notExists:
+          path: spec.template.spec.volumes
