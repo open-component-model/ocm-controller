@@ -84,7 +84,7 @@ type Client struct {
 
 var _ Contract = &Client{}
 
-// ClientOption configures optional Client behaviour.
+// ClientOption configures optional Client behavior.
 type ClientOption func(*Client)
 
 // WithRootCertsFile sets the path to a PEM bundle of trusted root certificates
@@ -105,6 +105,7 @@ func NewClient(client client.Client, cache cache.Cache, opts ...ClientOption) *C
 	for _, opt := range opts {
 		opt(c)
 	}
+
 	return c
 }
 
