@@ -1158,6 +1158,11 @@ func TestClient_VerifyComponentWithEmptyPublicKeyUsesSignatureChain(t *testing.T
 					PublicKey: v1alpha1.PublicKey{
 						Value: "",
 					},
+					// Opt in to key-optional verification (empty issuers list).
+					// The library then tries to read the key from the signature;
+					// the plain signature has no embedded certificate, so this
+					// fails with a public-key error (the behaviour under test).
+					Issuers: &[]string{},
 				},
 			},
 		},
@@ -1765,15 +1770,17 @@ func TestClient_GetLatestValidComponentVersionNoMatchingConstraint(t *testing.T)
 	require.Nil(t, selected)
 }
 
-// TestClient_SignaturePublicKeysSkipsEmptyPublicKey verifies that a signature
-// with neither an inline value nor a secretRef is skipped (no map entry) and
-// does not error. This is the controller analogue of the OCM CLI leaving the
-// key unregistered so the library extracts it from the signature chain.
-func TestClient_SignaturePublicKeysSkipsEmptyPublicKey(t *testing.T) {
+// TestClient_SignaturePublicKeysEmptyPublicKeyRequiresIssuersOptIn verifies the
+// explicit opt-in contract: a signature with neither an inline value nor a
+// secretRef AND no issuers is a configuration error (nil issuers), whereas the
+// same signature with an empty issuers list ([]) opts in to key-optional
+// (TSA/embedded-chain) verification and is skipped without a key entry.
+func TestClient_SignaturePublicKeysEmptyPublicKeyRequiresIssuersOptIn(t *testing.T) {
 	fakeKubeClient := env.FakeKubeClient()
 	ocmClient := NewClient(fakeKubeClient, nil)
 
-	obj := &v1alpha1.ComponentVersion{
+	// nil issuers + empty PublicKey -> error.
+	objErr := &v1alpha1.ComponentVersion{
 		ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "default"},
 		Spec: v1alpha1.ComponentVersionSpec{
 			Verify: []v1alpha1.Signature{
@@ -1781,15 +1788,28 @@ func TestClient_SignaturePublicKeysSkipsEmptyPublicKey(t *testing.T) {
 			},
 		},
 	}
+	_, err := ocmClient.signaturePublicKeys(t.Context(), objErr)
+	require.ErrorContains(t, err, "no-pinned-key")
+	require.ErrorContains(t, err, "publicKey.value, publicKey.secretRef, or issuers")
 
-	keys, err := ocmClient.signaturePublicKeys(t.Context(), obj)
+	// empty issuers list ([]) + empty PublicKey -> valid opt-in, no key entry.
+	emptyIssuers := []string{}
+	objOK := &v1alpha1.ComponentVersion{
+		ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "default"},
+		Spec: v1alpha1.ComponentVersionSpec{
+			Verify: []v1alpha1.Signature{
+				{Name: "no-pinned-key", PublicKey: v1alpha1.PublicKey{}, Issuers: &emptyIssuers},
+			},
+		},
+	}
+	keys, err := ocmClient.signaturePublicKeys(t.Context(), objOK)
 	require.NoError(t, err)
-	require.Empty(t, keys, "an empty PublicKey must not produce a key entry")
+	require.Empty(t, keys, "an opted-in key-optional signature must not produce a key entry")
 }
 
 // TestClient_SignaturePublicKeysMixedPinnedAndEmpty verifies that pinned and
-// un-pinned signatures coexist: the pinned one yields a key entry, the empty
-// one is skipped, and there is no error.
+// un-pinned (opted-in via empty issuers) signatures coexist: the pinned one
+// yields a key entry, the opted-in one is skipped, and there is no error.
 func TestClient_SignaturePublicKeysMixedPinnedAndEmpty(t *testing.T) {
 	publicKey1, err := os.ReadFile(filepath.Join("testdata", "public1_key.pem"))
 	require.NoError(t, err)
@@ -1801,12 +1821,13 @@ func TestClient_SignaturePublicKeysMixedPinnedAndEmpty(t *testing.T) {
 		Name:      "pinned",
 		PublicKey: v1alpha1.PublicKey{Value: base64.StdEncoding.EncodeToString(publicKey1)},
 	}
-	empty := v1alpha1.Signature{Name: "empty", PublicKey: v1alpha1.PublicKey{}}
+	emptyIssuers := []string{}
+	optedIn := v1alpha1.Signature{Name: "opted-in", PublicKey: v1alpha1.PublicKey{}, Issuers: &emptyIssuers}
 
 	obj := &v1alpha1.ComponentVersion{
 		ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "default"},
 		Spec: v1alpha1.ComponentVersionSpec{
-			Verify: []v1alpha1.Signature{pinned, empty},
+			Verify: []v1alpha1.Signature{pinned, optedIn},
 		},
 	}
 
@@ -1815,8 +1836,8 @@ func TestClient_SignaturePublicKeysMixedPinnedAndEmpty(t *testing.T) {
 	require.Len(t, keys, 1, "only the pinned signature should produce a key entry")
 	_, ok := keys[pinned]
 	require.True(t, ok, "pinned signature must have a key entry")
-	_, ok = keys[empty]
-	require.False(t, ok, "empty-PublicKey signature must be skipped")
+	_, ok = keys[optedIn]
+	require.False(t, ok, "opted-in key-optional signature must be skipped")
 }
 
 // TestClient_WithRootCertsFile verifies the functional option records the

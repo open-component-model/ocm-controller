@@ -440,6 +440,15 @@ func (c *Client) verifyComponent(
 			// chain (and any TSA timestamp) against the configured root certs.
 			if key, ok := publicKeys[signature]; ok {
 				options = append(options, signing.PublicKey(signature.Name, key))
+			} else if signature.Issuers != nil {
+				// Key-optional path (opted in via issuers). Any issuer DN(s)
+				// constrain the signing leaf's distinguished name. OCM holds a
+				// single issuer per signature name, so multiple entries are
+				// applied in order (last wins); 0 or 1 is the normal case.
+				// Ignored when a public key is pinned (the branch above).
+				for _, dn := range *signature.Issuers {
+					options = append(options, signing.IssuerFor(signature.Name, dn))
+				}
 			}
 			options = append(options, signing.VerifySignature(signature.Name))
 		}
@@ -482,13 +491,25 @@ func (c *Client) signaturePublicKeys(ctx context.Context, obj *v1alpha1.Componen
 			continue
 		}
 
-		// No inline value and no secret reference means "no pinned public key"
-		// for this signature. This mirrors how the OCM CLI/library expresses the
-		// absence of a key: nothing is registered, so opts.PublicKey(name) is nil,
-		// which drives the library to extract the key from the signature embedded
-		// certificate chain and validate it (incl. any RFC 3161 TSA timestamp)
-		// against the configured root certificates. Skip without recording a key.
+		// No inline value and no secret reference means the public key is not
+		// pinned for this signature. In that case verification relies on the
+		// certificate chain embedded in the signature (and any RFC 3161 TSA
+		// timestamp) being validated against the configured root certificates.
+		// That key-optional path must be opted into EXPLICITLY by providing an
+		// (optionally empty) issuers list, so a simply-incomplete config is not
+		// silently treated as keyless. nil issuers (field omitted) + no key is a
+		// configuration error; an empty issuers list ([]) is a valid opt-in.
 		if signature.PublicKey.SecretRef == nil {
+			if signature.Issuers == nil {
+				return nil, fmt.Errorf(
+					"verify entry %q: must set publicKey.value, publicKey.secretRef, or issuers (an empty issuers list opts in to TSA/embedded-chain verification)",
+					signature.Name,
+				)
+			}
+			// Opted in to key-optional verification: record no key so
+			// opts.PublicKey(name) stays nil and the library extracts/validates
+			// the key from the embedded certificate chain. Any issuer DN
+			// constraints are wired separately in verifyComponent.
 			continue
 		}
 
