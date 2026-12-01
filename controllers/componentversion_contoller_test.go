@@ -7,6 +7,7 @@ import (
 	"math/rand"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -458,6 +459,66 @@ func TestComponentVersionReconcileWithoutVerifiedCandidate(t *testing.T) {
 	require.True(t, conditions.IsFalse(obj, meta.ReadyCondition))
 	require.Equal(t, v1alpha1.CheckVersionFailedReason, conditions.GetReason(obj, meta.ReadyCondition))
 	require.Contains(t, conditions.GetMessage(obj, meta.ReadyCondition), "no matching versions found for constraint '>=1.0.0'")
+	require.Empty(t, obj.Status.ReconciledVersion)
+}
+
+// TestComponentVersionReconcileKeylessIssuersOptIn is a CR-reconcile (controller
+// tier) test for the key-optional verification opt-in: a verify entry with no
+// pinned public key but a (here empty) issuers list. It drives a signed
+// component through the REAL ocm client so the controller's verify path
+// (signaturePublicKeys + verifyComponent) actually runs:
+//   - requiredSignatureGroups finds the named signature (component is signed),
+//   - signaturePublicKeys takes the opt-in branch (no key registered) without
+//     erroring (issuers is non-nil), proving the opt-in is accepted/wired,
+//   - verifyComponent then attempts to extract the key from the signature's
+//     (absent) embedded certificate chain and fails -> the version is skipped.
+//
+// Because GetLatestValidComponentVersion swallows per-version verify errors and
+// ends with "no matching versions", the observable CR outcome is Ready=False /
+// CheckVersionFailedReason. This is a deliberately modest "wired-through" smoke
+// test at the CR tier; the precise opt-in/error-gate assertions live in the
+// pkg/ocm unit tests.
+func TestComponentVersionReconcileKeylessIssuersOptIn(t *testing.T) {
+	privateKey, err := os.ReadFile(filepath.Join("..", "pkg", "ocm", "testdata", "private_key.pem"))
+	require.NoError(t, err)
+	publicKey, err := os.ReadFile(filepath.Join("..", "pkg", "ocm", "testdata", "public1_key.pem"))
+	require.NoError(t, err)
+
+	obj := DefaultComponent.DeepCopy()
+	obj.Spec.Version.Semver = ">=1.0.0"
+	// Key-optional opt-in: no publicKey value/secretRef, issuers present (empty).
+	obj.Spec.Verify = []v1alpha1.Signature{{Name: "production", Issuers: &[]string{}}}
+
+	kubeClient := env.FakeKubeClient(WithObjects(obj))
+	octx := ocmfake.NewFakeOCMContext()
+	for _, version := range []string{"1.0.0", "2.0.0"} {
+		require.NoError(t, octx.AddComponent(&ocmfake.Component{
+			Name:    obj.Spec.Component,
+			Version: version,
+			Sign: &ocmfake.Sign{
+				Name:    "production",
+				PrivKey: privateKey,
+				PubKey:  publicKey,
+			},
+		}))
+	}
+	reconciler := ComponentVersionReconciler{
+		Client: kubeClient, Scheme: env.scheme,
+		EventRecorder: &events.FakeRecorder{Events: make(chan string, 32)},
+		OCMClient: &componentVersionTestClient{
+			Contract: ocmclient.NewClient(kubeClient, nil), context: octx,
+		},
+	}
+	key := types.NamespacedName{Name: obj.Name, Namespace: obj.Namespace}
+	result, err := reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+	require.NoError(t, err)
+	require.Equal(t, obj.GetRequeueAfter(), result.RequeueAfter)
+	require.NoError(t, kubeClient.Get(t.Context(), key, obj))
+	// The opt-in config was accepted and reconciled through the real client; the
+	// plain signature cannot be verified key-optionally (no embedded chain), so
+	// no version verifies and the CR reports the standard failure.
+	require.True(t, conditions.IsFalse(obj, meta.ReadyCondition))
+	require.Equal(t, v1alpha1.CheckVersionFailedReason, conditions.GetReason(obj, meta.ReadyCondition))
 	require.Empty(t, obj.Status.ReconciledVersion)
 }
 
