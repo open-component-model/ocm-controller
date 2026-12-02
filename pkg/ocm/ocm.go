@@ -500,6 +500,10 @@ func (c *Client) signaturePublicKeys(ctx context.Context, obj *v1alpha1.Componen
 		// silently treated as keyless. nil issuers (field omitted) + no key is a
 		// configuration error; an empty issuers list ([]) is a valid opt-in.
 		if signature.PublicKey.SecretRef == nil {
+			if c.rootCertsPath == "" {
+				return nil, errors.New("no public key provided and no signing root certificates configured")
+			}
+
 			if signature.Issuers == nil {
 				return nil, fmt.Errorf(
 					"verify entry %q: must set publicKey.value, publicKey.secretRef, or issuers (an empty issuers list opts in to TSA/embedded-chain verification)",

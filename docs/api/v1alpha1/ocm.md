@@ -2050,6 +2050,31 @@ PublicKey
 which will be used to validate the named signature.</p>
 </td>
 </tr>
+<tr>
+<td>
+<code>issuers</code><br>
+<em>
+string
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>Issuers optionally constrains the signing certificate&rsquo;s distinguished
+name(s) for this signature AND serves as the explicit opt-in to
+key-optional verification (verify the certificate chain embedded in the
+signature, including any RFC 3161 TSA timestamp, against the controller&rsquo;s
+configured root certificates).</p>
+<p>This is a pointer so an ABSENT field (nil) is distinguishable from an
+explicitly EMPTY list ([]):
+- nil (field omitted): no opt-in &ndash; combined with an empty PublicKey this
+is a configuration error (see the reconcile validation).
+- [] (present, empty): opt in to key-optional/TSA verification with NO
+issuer DN constraint.
+- non-empty: additionally pin the issuer DN(s) (each is a plain common
+name or an RFC-2253-style DN), matched against the signing leaf.
+Ignored when PublicKey.Value or PublicKey.SecretRef is set.</p>
+</td>
+</tr>
 </tbody>
 </table>
 </div>
