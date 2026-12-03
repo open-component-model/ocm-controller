@@ -19,9 +19,6 @@ permissions:
 jobs:
   run-e2e-suite:
     runs-on: ubuntu-latest
-    environment:
-      name: notifications
-      deployment: false
     steps:
       - name: Self Hosted Runner Post Job Cleanup Action
         uses: TooMuch4U/actions-clean@9b358e33df99574ac0bdf2e92fa3db1ae1415563
@@ -49,10 +46,20 @@ jobs:
       - name: Run E2E tests
         id: e2e-tests
         run: make e2e-verbose
-      - name: Notify on Failure
+
+  notify:
+    needs: run-e2e-suite
+    # always(): report failures too. Runs only for the nightly run on main.
+    if: ${{ always() && github.event_name == 'schedule' && github.ref_name == 'main' }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    environment:
+      name: notifications
+      deployment: false
+    steps:
+      - name: Notify Slack
         id: slack-notification
         uses: slackapi/slack-github-action@0bc3581177d9a0f8d555e07689384b376528e8fa
-        if: ${{ github.ref_name  == 'main' && github.event_name == 'schedule' && always() }}
         with:
           method: chat.postMessage
           token: ${{ secrets.OCM_GITHUB_SLACK_BOT_TOKEN }}
@@ -61,14 +68,14 @@ jobs:
           payload: |
             {
               "channel": "C03NF7KH128",
-              "text": "${{ github.repository }} e2e Tests Status: ${{ steps.e2e-tests.conclusion }}",
+              "text": "${{ github.repository }} e2e Tests Status: ${{ needs.run-e2e-suite.result }}",
               "blocks": [
                 {
                   "type": "section",
                   "text":
                    {
                       "type": "mrkdwn",
-                      "text": "e2e Test for OCM Controller  ${{ job.status == 'success' && ':white_check_mark:' || ':x:' }}  <https://github.com/open-component-model/ocm-controller/actions/workflows/e2e.yaml|Github Action>"
+                      "text": "e2e Test for OCM Controller  ${{ needs.run-e2e-suite.result == 'success' && ':white_check_mark:' || ':x:' }}  <https://github.com/open-component-model/ocm-controller/actions/workflows/e2e.yaml|Github Action>"
                     }
                 }
               ]
