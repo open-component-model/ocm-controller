@@ -1777,9 +1777,11 @@ func TestClient_GetLatestValidComponentVersionNoMatchingConstraint(t *testing.T)
 // (TSA/embedded-chain) verification and is skipped without a key entry.
 func TestClient_SignaturePublicKeysEmptyPublicKeyRequiresIssuersOptIn(t *testing.T) {
 	fakeKubeClient := env.FakeKubeClient()
-	ocmClient := NewClient(fakeKubeClient, nil)
+	// Root certs are configured so the key-optional (chain/TSA) path is
+	// reachable; the opt-in contract itself is what this test exercises.
+	ocmClient := NewClient(fakeKubeClient, nil, WithRootCertsFile("/etc/ocm/trust/roots.pem"))
 
-	// nil issuers + empty PublicKey -> error.
+	// nil issuers + empty PublicKey -> error naming the signature and the fix.
 	objErr := &v1alpha1.ComponentVersion{
 		ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "default"},
 		Spec: v1alpha1.ComponentVersionSpec{
@@ -1805,6 +1807,12 @@ func TestClient_SignaturePublicKeysEmptyPublicKeyRequiresIssuersOptIn(t *testing
 	keys, err := ocmClient.signaturePublicKeys(t.Context(), objOK)
 	require.NoError(t, err)
 	require.Empty(t, keys, "an opted-in key-optional signature must not produce a key entry")
+
+	// empty issuers list ([]) + empty PublicKey but NO root certs configured ->
+	// guard error: key-optional verification cannot anchor the chain.
+	noRootsClient := NewClient(fakeKubeClient, nil)
+	_, err = noRootsClient.signaturePublicKeys(t.Context(), objOK)
+	require.ErrorContains(t, err, "no signing root certificates configured")
 }
 
 // TestClient_SignaturePublicKeysMixedPinnedAndEmpty verifies that pinned and
@@ -1815,7 +1823,8 @@ func TestClient_SignaturePublicKeysMixedPinnedAndEmpty(t *testing.T) {
 	require.NoError(t, err)
 
 	fakeKubeClient := env.FakeKubeClient()
-	ocmClient := NewClient(fakeKubeClient, nil)
+	// Root certs configured so the opted-in key-optional signature is allowed.
+	ocmClient := NewClient(fakeKubeClient, nil, WithRootCertsFile("/etc/ocm/trust/roots.pem"))
 
 	pinned := v1alpha1.Signature{
 		Name:      "pinned",
