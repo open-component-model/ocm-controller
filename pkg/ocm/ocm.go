@@ -32,6 +32,7 @@ import (
 	"ocm.software/ocm/api/ocm/tools/signing"
 	"ocm.software/ocm/api/ocm/tools/transfer"
 	"ocm.software/ocm/api/ocm/tools/transfer/transferhandler/standard"
+	"ocm.software/ocm/api/tech/signing/signutils"
 	"ocm.software/ocm/api/utils/iotools"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -74,16 +75,38 @@ type Contract interface {
 type Client struct {
 	client client.Client
 	cache  cache.Cache
+	// rootCertsPath, when set, is a path to a PEM bundle of trusted root
+	// certificates (signing root CA + TSA root CA). It is supplied to signature
+	// verification so that signatures carrying an embedded certificate chain
+	// (and any RFC 3161 TSA timestamp) can be validated against these roots.
+	rootCertsPath string
 }
 
 var _ Contract = &Client{}
 
+// ClientOption configures optional Client behavior.
+type ClientOption func(*Client)
+
+// WithRootCertsFile sets the path to a PEM bundle of trusted root certificates
+// used during signature verification (for PEM certificate-chain / TSA
+// signatures). An empty path disables root-certificate verification.
+func WithRootCertsFile(path string) ClientOption {
+	return func(c *Client) {
+		c.rootCertsPath = path
+	}
+}
+
 // NewClient creates a new fetcher Client using the provided k8s client.
-func NewClient(client client.Client, cache cache.Cache) *Client {
-	return &Client{
+func NewClient(client client.Client, cache cache.Cache, opts ...ClientOption) *Client {
+	c := &Client{
 		client: client,
 		cache:  cache,
 	}
+	for _, opt := range opts {
+		opt(c)
+	}
+
+	return c
 }
 
 func (c *Client) CreateAuthenticatedOCMContext(ctx context.Context, obj *v1alpha1.ComponentVersion) (ocm.Context, error) {
@@ -383,6 +406,23 @@ func (c *Client) verifyComponent(
 
 	logger := log.FromContext(ctx)
 	resolver := resolvers.NewCompoundResolver(cv.Repository())
+
+	// Load the trusted root certificates once per call (not per signature
+	// group). When configured, the same pool anchors both the signing-cert
+	// chain and the TSA token chain for every group below.
+	var rootCertsOption signing.Option
+	if c.rootCertsPath != "" {
+		pem, err := os.ReadFile(c.rootCertsPath)
+		if err != nil {
+			return fmt.Errorf("failed to read root certificates file %q: %w", c.rootCertsPath, err)
+		}
+		pool, err := signutils.GetCertPool(pem, false)
+		if err != nil {
+			return fmt.Errorf("failed to build root certificate pool from %q: %w", c.rootCertsPath, err)
+		}
+		rootCertsOption = signing.RootCertificates(pool)
+	}
+
 	for _, group := range groups {
 		value := group.digest.Value
 		if value == "" {
@@ -390,11 +430,27 @@ func (c *Client) verifyComponent(
 		}
 
 		options := []signing.Option{signing.Resolver(resolver), signing.VerifyDigests()}
+		if rootCertsOption != nil {
+			options = append(options, rootCertsOption)
+		}
 		for _, signature := range group.signatures {
-			options = append(options,
-				signing.PublicKey(signature.Name, publicKeys[signature]),
-				signing.VerifySignature(signature.Name),
-			)
+			// Only register a public key when one was configured. When absent,
+			// omit the PublicKey option so opts.PublicKey(name) stays nil and the
+			// library extracts/validates the key from the signature certificate
+			// chain (and any TSA timestamp) against the configured root certs.
+			if key, ok := publicKeys[signature]; ok {
+				options = append(options, signing.PublicKey(signature.Name, key))
+			} else if signature.Issuers != nil {
+				// Key-optional path (opted in via issuers). Any issuer DN(s)
+				// constrain the signing leaf's distinguished name. OCM holds a
+				// single issuer per signature name, so multiple entries are
+				// applied in order (last wins); 0 or 1 is the normal case.
+				// Ignored when a public key is pinned (the branch above).
+				for _, dn := range *signature.Issuers {
+					options = append(options, signing.IssuerFor(signature.Name, dn))
+				}
+			}
+			options = append(options, signing.VerifySignature(signature.Name))
 		}
 
 		opts := signing.NewOptions(options...)
@@ -435,8 +491,30 @@ func (c *Client) signaturePublicKeys(ctx context.Context, obj *v1alpha1.Componen
 			continue
 		}
 
+		// No inline value and no secret reference means the public key is not
+		// pinned for this signature. In that case verification relies on the
+		// certificate chain embedded in the signature (and any RFC 3161 TSA
+		// timestamp) being validated against the configured root certificates.
+		// That key-optional path must be opted into EXPLICITLY by providing an
+		// (optionally empty) issuers list, so a simply-incomplete config is not
+		// silently treated as keyless. nil issuers (field omitted) + no key is a
+		// configuration error; an empty issuers list ([]) is a valid opt-in.
 		if signature.PublicKey.SecretRef == nil {
-			return nil, errors.New("kubernetes secret reference not provided")
+			if c.rootCertsPath == "" {
+				return nil, errors.New("no public key provided and no signing root certificates configured")
+			}
+
+			if signature.Issuers == nil {
+				return nil, fmt.Errorf(
+					"verify entry %q: must set publicKey.value, publicKey.secretRef, or issuers (an empty issuers list opts in to TSA/embedded-chain verification)",
+					signature.Name,
+				)
+			}
+			// Opted in to key-optional verification: record no key so
+			// opts.PublicKey(name) stays nil and the library extracts/validates
+			// the key from the embedded certificate chain. Any issuer DN
+			// constraints are wired separately in verifyComponent.
+			continue
 		}
 
 		name := signature.PublicKey.SecretRef.Name

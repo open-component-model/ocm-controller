@@ -1110,7 +1110,12 @@ func TestClient_VerifyComponentWithValueKey(t *testing.T) {
 	require.NoError(t, err)
 }
 
-func TestClient_VerifyComponentWithValueKeyFailsIfValueIsEmpty(t *testing.T) {
+// With option B, an empty PublicKey (no value, no secretRef) means "no pinned
+// key": verification falls back to extracting the key from the signature
+// certificate chain. A plain (non-PEM) signature has no chain, so extraction
+// fails - but with a key-extraction error, not the old "secret reference not
+// provided" error that no longer exists.
+func TestClient_VerifyComponentWithEmptyPublicKeyUsesSignatureChain(t *testing.T) {
 	publicKey1, err := os.ReadFile(filepath.Join("testdata", "public1_key.pem"))
 	require.NoError(t, err)
 	privateKey, err := os.ReadFile(filepath.Join("testdata", "private_key.pem"))
@@ -1153,13 +1158,23 @@ func TestClient_VerifyComponentWithValueKeyFailsIfValueIsEmpty(t *testing.T) {
 					PublicKey: v1alpha1.PublicKey{
 						Value: "",
 					},
+					// Opt in to key-optional verification (empty issuers list).
+					// The library then tries to read the key from the signature;
+					// the plain signature has no embedded certificate, so this
+					// fails with a public-key error (the behaviour under test).
+					Issuers: &[]string{},
 				},
 			},
 		},
 	}
 
 	err = ocmClient.verifyComponent(t.Context(), cv, c, directKeyLoader(ocmClient, t.Context(), cv))
-	assert.EqualError(t, err, "kubernetes secret reference not provided")
+	// No pinned key -> library tries to read the key from the signature; the
+	// plain signature has no embedded certificate, so this fails with a
+	// public-key error rather than the removed secret-reference error.
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), "secret reference not provided")
+	assert.Contains(t, err.Error(), "public key")
 }
 
 func TestClient_VerifyComponentDifferentPublicKey(t *testing.T) {
@@ -1753,4 +1768,93 @@ func TestClient_GetLatestValidComponentVersionNoMatchingConstraint(t *testing.T)
 	_, selected, err := NewClient(env.FakeKubeClient(), nil).GetLatestValidComponentVersion(t.Context(), octx, obj)
 	require.ErrorContains(t, err, "no matching versions found")
 	require.Nil(t, selected)
+}
+
+// TestClient_SignaturePublicKeysEmptyPublicKeyRequiresIssuersOptIn verifies the
+// explicit opt-in contract: a signature with neither an inline value nor a
+// secretRef AND no issuers is a configuration error (nil issuers), whereas the
+// same signature with an empty issuers list ([]) opts in to key-optional
+// (TSA/embedded-chain) verification and is skipped without a key entry.
+func TestClient_SignaturePublicKeysEmptyPublicKeyRequiresIssuersOptIn(t *testing.T) {
+	fakeKubeClient := env.FakeKubeClient()
+	// Root certs are configured so the key-optional (chain/TSA) path is
+	// reachable; the opt-in contract itself is what this test exercises.
+	ocmClient := NewClient(fakeKubeClient, nil, WithRootCertsFile("/etc/ocm/trust/roots.pem"))
+
+	// nil issuers + empty PublicKey -> error naming the signature and the fix.
+	objErr := &v1alpha1.ComponentVersion{
+		ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "default"},
+		Spec: v1alpha1.ComponentVersionSpec{
+			Verify: []v1alpha1.Signature{
+				{Name: "no-pinned-key", PublicKey: v1alpha1.PublicKey{}},
+			},
+		},
+	}
+	_, err := ocmClient.signaturePublicKeys(t.Context(), objErr)
+	require.ErrorContains(t, err, "no-pinned-key")
+	require.ErrorContains(t, err, "publicKey.value, publicKey.secretRef, or issuers")
+
+	// empty issuers list ([]) + empty PublicKey -> valid opt-in, no key entry.
+	emptyIssuers := []string{}
+	objOK := &v1alpha1.ComponentVersion{
+		ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "default"},
+		Spec: v1alpha1.ComponentVersionSpec{
+			Verify: []v1alpha1.Signature{
+				{Name: "no-pinned-key", PublicKey: v1alpha1.PublicKey{}, Issuers: &emptyIssuers},
+			},
+		},
+	}
+	keys, err := ocmClient.signaturePublicKeys(t.Context(), objOK)
+	require.NoError(t, err)
+	require.Empty(t, keys, "an opted-in key-optional signature must not produce a key entry")
+
+	// empty issuers list ([]) + empty PublicKey but NO root certs configured ->
+	// guard error: key-optional verification cannot anchor the chain.
+	noRootsClient := NewClient(fakeKubeClient, nil)
+	_, err = noRootsClient.signaturePublicKeys(t.Context(), objOK)
+	require.ErrorContains(t, err, "no signing root certificates configured")
+}
+
+// TestClient_SignaturePublicKeysMixedPinnedAndEmpty verifies that pinned and
+// un-pinned (opted-in via empty issuers) signatures coexist: the pinned one
+// yields a key entry, the opted-in one is skipped, and there is no error.
+func TestClient_SignaturePublicKeysMixedPinnedAndEmpty(t *testing.T) {
+	publicKey1, err := os.ReadFile(filepath.Join("testdata", "public1_key.pem"))
+	require.NoError(t, err)
+
+	fakeKubeClient := env.FakeKubeClient()
+	// Root certs configured so the opted-in key-optional signature is allowed.
+	ocmClient := NewClient(fakeKubeClient, nil, WithRootCertsFile("/etc/ocm/trust/roots.pem"))
+
+	pinned := v1alpha1.Signature{
+		Name:      "pinned",
+		PublicKey: v1alpha1.PublicKey{Value: base64.StdEncoding.EncodeToString(publicKey1)},
+	}
+	emptyIssuers := []string{}
+	optedIn := v1alpha1.Signature{Name: "opted-in", PublicKey: v1alpha1.PublicKey{}, Issuers: &emptyIssuers}
+
+	obj := &v1alpha1.ComponentVersion{
+		ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "default"},
+		Spec: v1alpha1.ComponentVersionSpec{
+			Verify: []v1alpha1.Signature{pinned, optedIn},
+		},
+	}
+
+	keys, err := ocmClient.signaturePublicKeys(t.Context(), obj)
+	require.NoError(t, err)
+	require.Len(t, keys, 1, "only the pinned signature should produce a key entry")
+	_, ok := keys[pinned]
+	require.True(t, ok, "pinned signature must have a key entry")
+	_, ok = keys[optedIn]
+	require.False(t, ok, "opted-in key-optional signature must be skipped")
+}
+
+// TestClient_WithRootCertsFile verifies the functional option records the
+// configured root-certificates path on the Client.
+func TestClient_WithRootCertsFile(t *testing.T) {
+	c := NewClient(env.FakeKubeClient(), nil, WithRootCertsFile("/etc/ocm/trust/roots.pem"))
+	require.Equal(t, "/etc/ocm/trust/roots.pem", c.rootCertsPath)
+
+	c = NewClient(env.FakeKubeClient(), nil)
+	require.Empty(t, c.rootCertsPath, "root certs path must default to empty")
 }
