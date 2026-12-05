@@ -78,6 +78,24 @@ type Signature struct {
 	// PublicKey provides a reference to a Kubernetes Secret of contain a blob of a public key that
 	// which will be used to validate the named signature.
 	PublicKey PublicKey `json:"publicKey"`
+
+	// Issuers optionally constrains the signing certificate's distinguished
+	// name(s) for this signature AND serves as the explicit opt-in to
+	// key-optional verification (verify the certificate chain embedded in the
+	// signature, including any RFC 3161 TSA timestamp, against the controller's
+	// configured root certificates).
+	//
+	// This is a pointer so an ABSENT field (nil) is distinguishable from an
+	// explicitly EMPTY list ([]):
+	//   - nil (field omitted): no opt-in -- combined with an empty PublicKey this
+	//     is a configuration error (see the reconcile validation).
+	//   - [] (present, empty): opt in to key-optional/TSA verification with NO
+	//     issuer DN constraint.
+	//   - non-empty: additionally pin the issuer DN(s) (each is a plain common
+	//     name or an RFC-2253-style DN), matched against the signing leaf.
+	// Ignored when PublicKey.Value or PublicKey.SecretRef is set.
+	// +optional
+	Issuers *[]string `json:"issuers,omitempty"`
 }
 
 // PublicKey specifies access to a public key for verification.

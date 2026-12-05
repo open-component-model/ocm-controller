@@ -138,6 +138,26 @@ spec:
                   description: Signature defines the details of a signature to use
                     for verification.
                   properties:
+                    issuers:
+                      description: |-
+                        Issuers optionally constrains the signing certificate's distinguished
+                        name(s) for this signature AND serves as the explicit opt-in to
+                        key-optional verification (verify the certificate chain embedded in the
+                        signature, including any RFC 3161 TSA timestamp, against the controller's
+                        configured root certificates).
+
+                        This is a pointer so an ABSENT field (nil) is distinguishable from an
+                        explicitly EMPTY list ([]):
+                          - nil (field omitted): no opt-in -- combined with an empty PublicKey this
+                            is a configuration error (see the reconcile validation).
+                          - [] (present, empty): opt in to key-optional/TSA verification with NO
+                            issuer DN constraint.
+                          - non-empty: additionally pin the issuer DN(s) (each is a plain common
+                            name or an RFC-2253-style DN), matched against the signing leaf.
+                        Ignored when PublicKey.Value or PublicKey.SecretRef is set.
+                      items:
+                        type: string
+                      type: array
                     name:
                       description: |-
                         Name specifies the name of the signature. An OCM component may have multiple
