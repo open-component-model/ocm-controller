@@ -5,11 +5,13 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	_ "github.com/distribution/distribution/v3/registry/storage/driver/inmemory"
 	"github.com/fluxcd/pkg/apis/meta"
@@ -1123,7 +1125,8 @@ func TestClient_VerifyComponentWithEmptyPublicKeyUsesSignatureChain(t *testing.T
 
 	fakeKubeClient := env.FakeKubeClient()
 	cache := &fakes.FakeCache{}
-	ocmClient := NewClient(fakeKubeClient, cache)
+	ca := newTestCA(t, "signing-root", time.Now().Add(-time.Hour))
+	ocmClient := NewClient(fakeKubeClient, cache, WithRootCertsFile(writeRoots(t, ca.cert)))
 	component := "ocm.software/ocm-demo-index"
 
 	octx := fakeocm.NewFakeOCMContext()
@@ -1174,7 +1177,9 @@ func TestClient_VerifyComponentWithEmptyPublicKeyUsesSignatureChain(t *testing.T
 	// public-key error rather than the removed secret-reference error.
 	require.Error(t, err)
 	assert.NotContains(t, err.Error(), "secret reference not provided")
-	assert.Contains(t, err.Error(), "public key")
+	assert.NotContains(t, err.Error(), "no signing root certificates configured")
+	assert.Contains(t, err.Error(), "failed to apply signing")
+	assert.Contains(t, err.Error(), fmt.Sprintf("public key %q not found", Signature))
 }
 
 func TestClient_VerifyComponentDifferentPublicKey(t *testing.T) {

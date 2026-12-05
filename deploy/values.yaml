@@ -96,6 +96,8 @@ manager:
   # directory mount (no subPath) is used so that updates to the Secret
   # propagate into the container without a pod restart. Independent of
   # registry.tls.
+  # The bundle is one trust pool for both chains: a public TSA root added here
+  # also anchors code-signing certificates issued under it (the subject match still applies).
   signingRootCerts:
     enabled: false
     # Name of the Secret holding the PEM bundle of trusted root certificates.
