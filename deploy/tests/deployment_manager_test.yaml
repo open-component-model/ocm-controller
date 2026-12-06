@@ -95,6 +95,12 @@ tests:
               items:
                 - key: roots.pem
                   path: roots.pem
+  - it: fails when signing root certs are enabled without a secret name
+    set:
+      manager.signingRootCerts.enabled: true
+    asserts:
+      - failedTemplate:
+          errorMessage: manager.signingRootCerts.secretName is required when manager.signingRootCerts.enabled is true
   - it: mounts both registry TLS and signing root certs when both enabled
     set:
       registry.tls.enabled: true
