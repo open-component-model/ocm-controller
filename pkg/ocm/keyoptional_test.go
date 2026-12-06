@@ -11,6 +11,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 	cms "github.com/InfiniteLoopSpace/go_S-MIME/cms/protocol"
 	"github.com/InfiniteLoopSpace/go_S-MIME/oid"
 	smimetsa "github.com/InfiniteLoopSpace/go_S-MIME/timestamp"
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ocmmetav1 "ocm.software/ocm/api/ocm/compdesc/meta/v1"
@@ -28,6 +30,7 @@ import (
 	"ocm.software/ocm/api/tech/signing/handlers/rsa"
 	"ocm.software/ocm/api/tech/signing/signutils"
 	ocmtsa "ocm.software/ocm/api/tech/signing/tsa"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/open-component-model/ocm-controller/api/v1alpha1"
 	fakeocm "github.com/open-component-model/ocm-controller/pkg/fakes"
@@ -229,6 +232,7 @@ func TestClient_VerifyComponentKeyOptionalCertChain(t *testing.T) {
 		issuers   *[]string
 		timestamp *timestamp
 		wantErr   string
+		wantLog   string
 	}{
 		{
 			name:    "valid chain without timestamp, default subject match on the signature name",
@@ -376,6 +380,16 @@ func TestClient_VerifyComponentKeyOptionalCertChain(t *testing.T) {
 			subject:   pkix.Name{CommonName: Signature},
 			issuers:   issuers(),
 			timestamp: &timestamp{cert: rogueTSACert, key: rogueTSAKey, genTime: now.Add(-time.Hour)},
+			wantLog:   "unknown authority",
+		},
+		{
+			name:      "expired chain with a trusted timestamp that has a zero generation time",
+			ca:        signingCA,
+			subject:   pkix.Name{CommonName: Signature},
+			notBefore: expiredAt.Add(-24 * time.Hour),
+			issuers:   issuers(),
+			timestamp: &timestamp{cert: tsaCert, key: tsaKey},
+			wantErr:   "timestamp has no generation time",
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -415,11 +429,24 @@ func TestClient_VerifyComponentKeyOptionalCertChain(t *testing.T) {
 
 			client := NewClient(env.FakeKubeClient(), nil, WithRootCertsFile(writeRoots(t, signingCA.cert, tsaCA.cert)))
 			cv := keyOptionalComponentVersion(component, v1alpha1.Signature{Name: sigName, Issuers: tt.issuers})
-			err := client.verifyComponent(t.Context(), cv, comp, directKeyLoader(client, t.Context(), cv))
+			var fallbackLogs []string
+			ctx := log.IntoContext(t.Context(), funcr.New(func(_, args string) {
+				if strings.Contains(args, "timestamp not trusted") {
+					fallbackLogs = append(fallbackLogs, args)
+				}
+			}, funcr.Options{}))
+			err := client.verifyComponent(ctx, cv, comp, directKeyLoader(client, ctx, cv))
 			if tt.wantErr == "" {
 				require.NoError(t, err)
 			} else {
 				require.ErrorContains(t, err, tt.wantErr)
+			}
+			if tt.wantLog == "" {
+				require.Empty(t, fallbackLogs)
+			} else {
+				require.Len(t, fallbackLogs, 1)
+				require.Contains(t, fallbackLogs[0], `"signature"="`+sigName+`"`)
+				require.Contains(t, fallbackLogs[0], tt.wantLog)
 			}
 		})
 	}

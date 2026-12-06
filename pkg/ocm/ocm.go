@@ -461,7 +461,7 @@ func (c *Client) verifyComponent(
 			return fmt.Errorf("%s signature did not match key value", group.signatures[0].Name)
 		}
 
-		if err := verifyKeyOptionalSigningTimes(cv, group.signatures, publicKeys, rootPool, opts); err != nil {
+		if err := verifyKeyOptionalSigningTimes(logger, cv, group.signatures, publicKeys, rootPool, opts); err != nil {
 			return err
 		}
 

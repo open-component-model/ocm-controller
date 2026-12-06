@@ -12,6 +12,7 @@ import (
 	smimeasn "github.com/InfiniteLoopSpace/go_S-MIME/asn1"
 	cms "github.com/InfiniteLoopSpace/go_S-MIME/cms/protocol"
 	smimetsa "github.com/InfiniteLoopSpace/go_S-MIME/timestamp"
+	"github.com/go-logr/logr"
 	"ocm.software/ocm/api/ocm"
 	"ocm.software/ocm/api/ocm/compdesc"
 	"ocm.software/ocm/api/ocm/tools/signing"
@@ -22,6 +23,7 @@ import (
 )
 
 func verifyKeyOptionalSigningTimes(
+	logger logr.Logger,
 	cv ocm.ComponentVersionAccess,
 	signatures []v1alpha1.Signature,
 	publicKeys map[v1alpha1.Signature][]byte,
@@ -32,7 +34,7 @@ func verifyKeyOptionalSigningTimes(
 		if _, pinned := publicKeys[signature]; pinned {
 			continue
 		}
-		if err := verifySigningTime(cv.GetDescriptor(), signature.Name, roots, opts); err != nil {
+		if err := verifySigningTime(logger, cv.GetDescriptor(), signature.Name, roots, opts); err != nil {
 			return err
 		}
 	}
@@ -42,7 +44,13 @@ func verifyKeyOptionalSigningTimes(
 
 // verifySigningTime runs after the library accepted a signature that had no pinned key. Without a timestamp
 // the library checks the chain at the leaf's NotBefore, so an expired chain would pass.
-func verifySigningTime(descriptor *compdesc.ComponentDescriptor, name string, roots *x509.CertPool, opts *signing.Options) error {
+func verifySigningTime(
+	logger logr.Logger,
+	descriptor *compdesc.ComponentDescriptor,
+	name string,
+	roots *x509.CertPool,
+	opts *signing.Options,
+) error {
 	if roots == nil {
 		return fmt.Errorf("signature %q: no root certificates to verify the signing certificate against", name)
 	}
@@ -79,11 +87,17 @@ func verifySigningTime(descriptor *compdesc.ComponentDescriptor, name string, ro
 
 	now := time.Now()
 	if err := signutils.VerifyCertificate(leaf, intermediates, roots, nil, &now); err != nil {
+		// yes, otherwise this error is ignored in purpose
 		if timestampErr != nil {
 			return fmt.Errorf("signature %q: timestamp not trusted (%w) and signing certificate not valid now: %w", name, timestampErr, err)
 		}
 
 		return fmt.Errorf("signature %q has no timestamp and its signing certificate is not valid now: %w", name, err)
+	}
+	if timestampErr != nil {
+		// this is a fallback behavior that is a bit lenient. we do log the error for awareness.
+		logger.Info("timestamp not trusted, verified the signing certificate at the current time instead",
+			"signature", name, "error", timestampErr.Error())
 	}
 
 	return nil
@@ -99,6 +113,10 @@ func verifyTimestamp(sig *compdesc.Signature, roots *x509.CertPool, opts *signin
 	info, err := smimetsa.ParseInfo(token.EncapContentInfo)
 	if err != nil {
 		return time.Time{}, fmt.Errorf("invalid timestamp info: %w", err)
+	}
+	// signutils.VerifyCertificate reads a zero time as the leaf's NotBefore, which an expired leaf passes.
+	if info.GenTime.IsZero() {
+		return time.Time{}, errors.New("timestamp has no generation time")
 	}
 
 	hash, digest, err := signing.DigestInfo(opts, &sig.Digest)
