@@ -439,7 +439,7 @@ func (c *Client) verifyComponent(
 			options = append(options, rootCertsOption)
 		}
 		for _, signature := range group.signatures {
-			signatureOptions, err := verifySignatureOptions(signature, publicKeys)
+			signatureOptions, err := verifySignatureOptions(logger, cv, signature, publicKeys, rootPool)
 			if err != nil {
 				return err
 			}
@@ -459,10 +459,6 @@ func (c *Client) verifyComponent(
 
 		if dig.Value != value {
 			return fmt.Errorf("%s signature did not match key value", group.signatures[0].Name)
-		}
-
-		if err := verifyKeyOptionalSigningTimes(logger, cv, group.signatures, publicKeys, rootPool, opts); err != nil {
-			return err
 		}
 
 		for _, signature := range group.signatures {
@@ -508,9 +504,8 @@ func (c *Client) signaturePublicKeys(ctx context.Context, obj *v1alpha1.Componen
 				)
 			}
 			// Opted in to key-optional verification: record no key so
-			// opts.PublicKey(name) stays nil and the library extracts/validates
-			// the key from the embedded certificate chain. Any issuer DN
-			// constraints are wired separately in verifyComponent.
+			// verifySignatureOptions takes it from the verified embedded
+			// certificate chain, where any issuer DN constraints apply.
 			if _, err := parseIssuer(signature); err != nil {
 				return nil, err
 			}
@@ -539,27 +534,34 @@ func (c *Client) signaturePublicKeys(ctx context.Context, obj *v1alpha1.Componen
 	return keys, nil
 }
 
-func verifySignatureOptions(signature v1alpha1.Signature, publicKeys map[v1alpha1.Signature][]byte) ([]signing.Option, error) {
-	var options []signing.Option
-	// Only register a public key when one was configured. When absent,
-	// omit the PublicKey option so opts.PublicKey(name) stays nil and the
-	// library extracts/validates the key from the signature certificate
-	// chain (and any TSA timestamp) against the configured root certs.
+func verifySignatureOptions(
+	logger logr.Logger,
+	cv ocm.ComponentVersionAccess,
+	signature v1alpha1.Signature,
+	publicKeys map[v1alpha1.Signature][]byte,
+	roots *x509.CertPool,
+) ([]signing.Option, error) {
+	options := []signing.Option{signing.VerifySignature(signature.Name)}
 	if key, ok := publicKeys[signature]; ok {
-		options = append(options, signing.PublicKey(signature.Name, key))
-	} else if signature.Issuers != nil {
-		// signing.IssuerFor drops DN parse errors and then clears the issuer check of the
-		// group's first signature, so only pre-validated names reach the library.
-		issuer, err := parseIssuer(signature)
-		if err != nil {
-			return nil, err
-		}
-		if issuer != nil {
-			options = append(options, signing.PKIXIssuerFor(signature.Name, *issuer))
-		}
+		return append(options, signing.PublicKey(signature.Name, key)), nil
 	}
 
-	return append(options, signing.VerifySignature(signature.Name)), nil
+	issuer, err := parseIssuer(signature)
+	if err != nil {
+		return nil, err
+	}
+	if issuer == nil {
+		// Like the library, expect the signature name as the subject when it is a DN.
+		if dn, err := signutils.ParseDN(signature.Name); err == nil {
+			issuer = dn
+		}
+	}
+	key, err := verifySigningTime(logger, cv.GetDescriptor(), signature.Name, issuer, roots, signingattr.Get(cv.GetContext()))
+	if err != nil {
+		return nil, err
+	}
+
+	return append(options, signing.PublicKey(signature.Name, key)), nil
 }
 
 // parseIssuer returns the issuer DN that constrains a key-optional signature, or nil when none is set.
@@ -569,7 +571,7 @@ func parseIssuer(signature v1alpha1.Signature) (*pkix.Name, error) {
 	}
 	switch n := len(*signature.Issuers); {
 	case n == 0:
-		// The library then matches the subject against the signature name, and drops the check if that is no usable DN.
+		// verifySignatureOptions then matches the subject against the signature name.
 		if _, err := parseSubjectDN(signature.Name); err != nil {
 			return nil, fmt.Errorf("verify entry %q: issuers is empty and the signature name is not a valid subject DN: %w", signature.Name, err)
 		}

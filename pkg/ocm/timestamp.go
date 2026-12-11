@@ -3,6 +3,7 @@ package ocm
 import (
 	"bytes"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/asn1"
 	"errors"
 	"fmt"
@@ -13,74 +14,58 @@ import (
 	cms "github.com/InfiniteLoopSpace/go_S-MIME/cms/protocol"
 	smimetsa "github.com/InfiniteLoopSpace/go_S-MIME/timestamp"
 	"github.com/go-logr/logr"
-	"ocm.software/ocm/api/ocm"
 	"ocm.software/ocm/api/ocm/compdesc"
 	"ocm.software/ocm/api/ocm/tools/signing"
+	ocmsigning "ocm.software/ocm/api/tech/signing"
 	"ocm.software/ocm/api/tech/signing/signutils"
 	ocmtsa "ocm.software/ocm/api/tech/signing/tsa"
-
-	"github.com/open-component-model/ocm-controller/api/v1alpha1"
 )
 
-func verifyKeyOptionalSigningTimes(
-	logger logr.Logger,
-	cv ocm.ComponentVersionAccess,
-	signatures []v1alpha1.Signature,
-	publicKeys map[v1alpha1.Signature][]byte,
-	roots *x509.CertPool,
-	opts *signing.Options,
-) error {
-	for _, signature := range signatures {
-		if _, pinned := publicKeys[signature]; pinned {
-			continue
-		}
-		if err := verifySigningTime(logger, cv.GetDescriptor(), signature.Name, roots, opts); err != nil {
-			return err
-		}
-	}
-
-	return nil
-}
-
-// verifySigningTime runs after the library accepted a signature that had no pinned key. Without a timestamp
-// the library checks the chain at the leaf's NotBefore, so an expired chain would pass.
+// verifySigningTime verifies the chain of a signature that has no pinned key and returns its leaf key, so the library
+// never extracts it: its tsa.Verify downloads the token's "CA Issuers" URLs before any trust check.
 func verifySigningTime(
 	logger logr.Logger,
 	descriptor *compdesc.ComponentDescriptor,
 	name string,
+	issuer *pkix.Name,
 	roots *x509.CertPool,
-	opts *signing.Options,
-) error {
+	registry ocmsigning.Registry,
+) (signutils.GenericPublicKey, error) {
 	if roots == nil {
-		return fmt.Errorf("signature %q: no root certificates to verify the signing certificate against", name)
+		return nil, fmt.Errorf("signature %q: no root certificates to verify the signing certificate against", name)
 	}
 
 	index := descriptor.GetSignatureIndex(name)
 	if index < 0 {
-		return fmt.Errorf("signature %q not found", name)
+		return nil, fmt.Errorf("signature %q not found", name)
 	}
 	sig := &descriptor.Signatures[index]
 
 	_, _, certs, err := signutils.GetSignatureFromPem([]byte(sig.Signature.Value))
 	if err != nil {
-		return fmt.Errorf("signature %q: failed to read certificate chain: %w", name, err)
+		return nil, fmt.Errorf("signature %q: failed to read certificate chain: %w", name, err)
 	}
 	if len(certs) == 0 {
-		return fmt.Errorf("signature %q: no certificate chain in signature", name)
+		return nil, fmt.Errorf("signature %q: no certificate chain in signature", name)
 	}
 	leaf, intermediates, err := signutils.GetCertificate(certs, false)
 	if err != nil {
-		return fmt.Errorf("signature %q: failed to read signing certificate: %w", name, err)
+		return nil, fmt.Errorf("signature %q: failed to read signing certificate: %w", name, err)
+	}
+	if issuer != nil {
+		if err := signutils.MatchDN(leaf.Subject, *issuer); err != nil {
+			return nil, fmt.Errorf("signature %q: issuer mismatch in public key certificate: %w", name, err)
+		}
 	}
 
 	var timestampErr error
 	if sig.Timestamp != nil {
-		genTime, err := verifyTimestamp(sig, roots, opts)
+		genTime, err := verifyTimestamp(sig, roots, registry)
 		if err == nil {
 			err = signutils.VerifyCertificate(leaf, intermediates, roots, nil, &genTime)
 		}
 		if err == nil {
-			return nil
+			return leaf.PublicKey, nil
 		}
 		timestampErr = err
 	}
@@ -89,10 +74,10 @@ func verifySigningTime(
 	if err := signutils.VerifyCertificate(leaf, intermediates, roots, nil, &now); err != nil {
 		// yes, otherwise this error is ignored in purpose
 		if timestampErr != nil {
-			return fmt.Errorf("signature %q: timestamp not trusted (%w) and signing certificate not valid now: %w", name, timestampErr, err)
+			return nil, fmt.Errorf("signature %q: timestamp not trusted (%w) and signing certificate not valid now: %w", name, timestampErr, err)
 		}
 
-		return fmt.Errorf("signature %q has no timestamp and its signing certificate is not valid now: %w", name, err)
+		return nil, fmt.Errorf("signature %q has no timestamp and its signing certificate is not valid now: %w", name, err)
 	}
 	if timestampErr != nil {
 		// this is a fallback behavior that is a bit lenient. we do log the error for awareness.
@@ -100,12 +85,12 @@ func verifySigningTime(
 			"signature", name, "error", timestampErr.Error())
 	}
 
-	return nil
+	return leaf.PublicKey, nil
 }
 
 // verifyTimestamp checks an RFC 3161 token itself instead of using ocm's tsa.Verify, because the underlying
 // go_S-MIME SignedData.Verify discards the TSA chain error and skips the signature check for RSA-PSS.
-func verifyTimestamp(sig *compdesc.Signature, roots *x509.CertPool, opts *signing.Options) (time.Time, error) {
+func verifyTimestamp(sig *compdesc.Signature, roots *x509.CertPool, registry ocmsigning.Registry) (time.Time, error) {
 	token, err := ocmtsa.FromPem([]byte(sig.Timestamp.Value))
 	if err != nil {
 		return time.Time{}, fmt.Errorf("invalid timestamp: %w", err)
@@ -119,7 +104,7 @@ func verifyTimestamp(sig *compdesc.Signature, roots *x509.CertPool, opts *signin
 		return time.Time{}, errors.New("timestamp has no generation time")
 	}
 
-	hash, digest, err := signing.DigestInfo(opts, &sig.Digest)
+	hash, digest, err := signing.DigestInfo(&signing.Options{Registry: registry}, &sig.Digest)
 	if err != nil {
 		return time.Time{}, fmt.Errorf("signature digest: %w", err)
 	}

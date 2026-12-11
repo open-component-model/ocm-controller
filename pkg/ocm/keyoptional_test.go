@@ -9,9 +9,12 @@ import (
 	"encoding/asn1"
 	"encoding/hex"
 	"math/big"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -39,6 +42,8 @@ import (
 type testCA struct {
 	cert *x509.Certificate
 	key  signutils.GenericPrivateKey
+	// caIssuers is the "CA Issuers" URL list of the TSA certificates this CA issues.
+	caIssuers []string
 }
 
 func newTestCA(t *testing.T, cn string, notBefore time.Time) testCA {
@@ -104,6 +109,7 @@ func (ca testCA) issueTSA(t *testing.T, notBefore time.Time, critical bool, ekus
 		NotAfter:              notBefore.Add(365 * 24 * time.Hour),
 		KeyUsage:              x509.KeyUsageDigitalSignature,
 		BasicConstraintsValid: true,
+		IssuingCertificateURL: ca.caIssuers,
 		ExtraExtensions:       []pkix.Extension{{Id: oidExtKeyUsageExt, Critical: critical, Value: ekuValue}},
 	}
 	caSigner, ok := ca.key.(crypto.Signer)
@@ -326,7 +332,7 @@ func TestClient_VerifyComponentKeyOptionalCertChain(t *testing.T) {
 				cert: tsaCert, key: tsaKey, genTime: expiredAt.Add(time.Hour),
 				digest: "0000000000000000000000000000000000000000000000000000000000000000",
 			},
-			wantErr: "digest mismatch",
+			wantErr: "timestamp does not cover the signature digest",
 		},
 		{
 			name:      "expired chain without EKU timestamped by its own key",
@@ -448,6 +454,57 @@ func TestClient_VerifyComponentKeyOptionalCertChain(t *testing.T) {
 				require.Contains(t, fallbackLogs[0], `"signature"="`+sigName+`"`)
 				require.Contains(t, fallbackLogs[0], tt.wantLog)
 			}
+		})
+	}
+}
+
+// The library's tsa.Verify downloads the "CA Issuers" URLs of the token's certificates before any trust check.
+func TestClient_VerifyComponentKeyOptionalDoesNotFetchCAIssuers(t *testing.T) {
+	const component = "ocm.software/key-optional-ca-issuers"
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		http.NotFound(w, r)
+	}))
+	defer server.Close()
+
+	now := time.Now()
+	signingCA := newTestCA(t, "signing-root", now.Add(-72*time.Hour))
+	tsaCA := newTestCA(t, "tsa-root", now.Add(-72*time.Hour))
+	selfMadeCA := newTestCA(t, "self-made-root", now.Add(-72*time.Hour))
+	tsaCA.caIssuers = []string{server.URL}
+	selfMadeCA.caIssuers = []string{server.URL}
+
+	for _, tt := range []struct {
+		name      string
+		signingCA testCA
+		tsaCA     testCA
+		wantErr   string
+	}{
+		{name: "trusted chain and timestamp", signingCA: signingCA, tsaCA: tsaCA},
+		{name: "self-made chain and timestamp", signingCA: selfMadeCA, tsaCA: selfMadeCA, wantErr: "unknown authority"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			requests.Store(0)
+			_, chain, key := tt.signingCA.issue(t, pkix.Name{CommonName: Signature}, now.Add(-time.Hour), 24*time.Hour, x509.ExtKeyUsageCodeSigning)
+			tsaCert, tsaKey := tt.tsaCA.issueTSA(t, now.Add(-72*time.Hour), true, oidKPTimeStamping)
+			require.Equal(t, []string{server.URL}, tsaCert.IssuingCertificateURL)
+
+			octx := fakeocm.NewFakeOCMContext()
+			comp := &fakeocm.Component{Name: component, Version: "v0.0.1"}
+			require.NoError(t, octx.AddComponent(comp))
+			signWithChain(t, comp, Signature, key, chain, tt.signingCA.cert)
+			attachTimestamp(t, comp, Signature, comp.GetDescriptor().Signatures[0].Digest.Value, tsaCert, tsaKey, now.Add(-time.Minute), 1)
+
+			client := NewClient(env.FakeKubeClient(), nil, WithRootCertsFile(writeRoots(t, signingCA.cert, tsaCA.cert)))
+			cv := keyOptionalComponentVersion(component, v1alpha1.Signature{Name: Signature, Issuers: issuers()})
+			err := client.verifyComponent(t.Context(), cv, comp, directKeyLoader(client, t.Context(), cv))
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tt.wantErr)
+			}
+			require.Zero(t, requests.Load())
 		})
 	}
 }
