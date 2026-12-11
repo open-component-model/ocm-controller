@@ -128,7 +128,7 @@ spec:
       {{- if .Values.manager.signingRootCerts.enabled }}
         - name: signing-root-certs
           secret:
-            secretName: {{ .Values.manager.signingRootCerts.secretName | quote }}
+            secretName: {{ required "manager.signingRootCerts.secretName is required when manager.signingRootCerts.enabled is true" .Values.manager.signingRootCerts.secretName | quote }}
             items:
               - key: {{ .Values.manager.signingRootCerts.key | quote }}
                 path: {{ .Values.manager.signingRootCerts.key | quote }}

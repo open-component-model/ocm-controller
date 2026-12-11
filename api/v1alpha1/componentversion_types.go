@@ -77,24 +77,28 @@ type Signature struct {
 
 	// PublicKey provides a reference to a Kubernetes Secret of contain a blob of a public key that
 	// which will be used to validate the named signature.
-	PublicKey PublicKey `json:"publicKey"`
+	// It may be omitted when Issuers is set.
+	// +optional
+	PublicKey PublicKey `json:"publicKey,omitempty"`
 
-	// Issuers optionally constrains the signing certificate's distinguished
-	// name(s) for this signature AND serves as the explicit opt-in to
-	// key-optional verification (verify the certificate chain embedded in the
-	// signature, including any RFC 3161 TSA timestamp, against the controller's
-	// configured root certificates).
+	// Issuers is the explicit opt-in to key-optional verification when PublicKey is empty: the
+	// certificate chain embedded in the signature, including any RFC 3161 TSA timestamp, is verified
+	// against the controller's configured root certificates. Without a verified timestamp the
+	// signing chain must also be valid at the current time.
 	//
 	// This is a pointer so an ABSENT field (nil) is distinguishable from an
 	// explicitly EMPTY list ([]):
-	//   - nil (field omitted): no opt-in -- combined with an empty PublicKey this
-	//     is a configuration error (see the reconcile validation).
-	//   - [] (present, empty): opt in to key-optional/TSA verification with NO
-	//     issuer DN constraint.
-	//   - non-empty: additionally pin the issuer DN(s) (each is a plain common
-	//     name or an RFC-2253-style DN), matched against the signing leaf.
-	// Ignored when PublicKey.Value or PublicKey.SecretRef is set.
+	//   - nil (field omitted): no opt-in. Combined with an empty PublicKey this
+	//     is a configuration error.
+	//   - [] (present, empty): opt in. The signing certificate's subject must match
+	//     the signature name read as a DN (the OCM library default), e.g. CN=<name>.
+	//     A signature name that is not a usable DN is rejected.
+	//   - one entry: opt in and match the subject against this DN (a plain common
+	//     name or an RFC-2253-style DN) instead of the signature name.
+	// At most one entry is allowed. Ignored when PublicKey.Value or PublicKey.SecretRef is set.
 	// +optional
+	// +kubebuilder:validation:MaxItems=1
+	// +kubebuilder:validation:items:MinLength=1
 	Issuers *[]string `json:"issuers,omitempty"`
 }
 

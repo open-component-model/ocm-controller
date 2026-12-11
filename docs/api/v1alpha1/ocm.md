@@ -2046,8 +2046,10 @@ PublicKey
 </em>
 </td>
 <td>
+<em>(Optional)</em>
 <p>PublicKey provides a reference to a Kubernetes Secret of contain a blob of a public key that
-which will be used to validate the named signature.</p>
+which will be used to validate the named signature.
+It may be omitted when Issuers is set.</p>
 </td>
 </tr>
 <tr>
@@ -2059,20 +2061,20 @@ string
 </td>
 <td>
 <em>(Optional)</em>
-<p>Issuers optionally constrains the signing certificate&rsquo;s distinguished
-name(s) for this signature AND serves as the explicit opt-in to
-key-optional verification (verify the certificate chain embedded in the
-signature, including any RFC 3161 TSA timestamp, against the controller&rsquo;s
-configured root certificates).</p>
+<p>Issuers is the explicit opt-in to key-optional verification when PublicKey is empty: the
+certificate chain embedded in the signature, including any RFC 3161 TSA timestamp, is verified
+against the controller&rsquo;s configured root certificates. Without a verified timestamp the
+signing chain must also be valid at the current time.</p>
 <p>This is a pointer so an ABSENT field (nil) is distinguishable from an
 explicitly EMPTY list ([]):
-- nil (field omitted): no opt-in &ndash; combined with an empty PublicKey this
-is a configuration error (see the reconcile validation).
-- [] (present, empty): opt in to key-optional/TSA verification with NO
-issuer DN constraint.
-- non-empty: additionally pin the issuer DN(s) (each is a plain common
-name or an RFC-2253-style DN), matched against the signing leaf.
-Ignored when PublicKey.Value or PublicKey.SecretRef is set.</p>
+- nil (field omitted): no opt-in. Combined with an empty PublicKey this
+is a configuration error.
+- [] (present, empty): opt in. The signing certificate&rsquo;s subject must match
+the signature name read as a DN (the OCM library default), e.g. CN=<name>.
+A signature name that is not a usable DN is rejected.
+- one entry: opt in and match the subject against this DN (a plain common
+name or an RFC-2253-style DN) instead of the signature name.
+At most one entry is allowed. Ignored when PublicKey.Value or PublicKey.SecretRef is set.</p>
 </td>
 </tr>
 </tbody>

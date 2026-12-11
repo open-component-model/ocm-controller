@@ -5,11 +5,13 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	_ "github.com/distribution/distribution/v3/registry/storage/driver/inmemory"
 	"github.com/fluxcd/pkg/apis/meta"
@@ -1123,7 +1125,8 @@ func TestClient_VerifyComponentWithEmptyPublicKeyUsesSignatureChain(t *testing.T
 
 	fakeKubeClient := env.FakeKubeClient()
 	cache := &fakes.FakeCache{}
-	ocmClient := NewClient(fakeKubeClient, cache)
+	ca := newTestCA(t, "signing-root", time.Now().Add(-time.Hour))
+	ocmClient := NewClient(fakeKubeClient, cache, WithRootCertsFile(writeRoots(t, ca.cert)))
 	component := "ocm.software/ocm-demo-index"
 
 	octx := fakeocm.NewFakeOCMContext()
@@ -1159,9 +1162,9 @@ func TestClient_VerifyComponentWithEmptyPublicKeyUsesSignatureChain(t *testing.T
 						Value: "",
 					},
 					// Opt in to key-optional verification (empty issuers list).
-					// The library then tries to read the key from the signature;
-					// the plain signature has no embedded certificate, so this
-					// fails with a public-key error (the behaviour under test).
+					// The key then comes from the signature's certificate chain;
+					// the plain signature has none, so this fails (the behaviour
+					// under test).
 					Issuers: &[]string{},
 				},
 			},
@@ -1169,12 +1172,13 @@ func TestClient_VerifyComponentWithEmptyPublicKeyUsesSignatureChain(t *testing.T
 	}
 
 	err = ocmClient.verifyComponent(t.Context(), cv, c, directKeyLoader(ocmClient, t.Context(), cv))
-	// No pinned key -> library tries to read the key from the signature; the
-	// plain signature has no embedded certificate, so this fails with a
-	// public-key error rather than the removed secret-reference error.
+	// No pinned key -> the key is read from the signature; the plain signature
+	// has no embedded certificate, so this fails with a chain error rather
+	// than the removed secret-reference error.
 	require.Error(t, err)
 	assert.NotContains(t, err.Error(), "secret reference not provided")
-	assert.Contains(t, err.Error(), "public key")
+	assert.NotContains(t, err.Error(), "no signing root certificates configured")
+	assert.Contains(t, err.Error(), fmt.Sprintf("signature %q: failed to read certificate chain", Signature))
 }
 
 func TestClient_VerifyComponentDifferentPublicKey(t *testing.T) {
