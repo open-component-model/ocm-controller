@@ -120,19 +120,12 @@ jobs:
         ref: refs/tags/${{ needs.version.outputs.version }}
         fetch-depth: 0
         persist-credentials: false
+    # Release artifacts are built without a cache another workflow run could have written.
     - name: Setup Go
       uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
       with:
         go-version-file: '${{ github.workspace }}/go.mod'
-    - name: Cache go-build and mod
-      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-      with:
-        path: |
-          ~/.cache/go-build/
-          ~/go/pkg/mod/
-        key: go-${{ hashFiles('go.sum') }}
-        restore-keys: |
-          go-
+        cache: false
     - name: Log in to the Container registry
       uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
       with:
@@ -144,7 +137,7 @@ jobs:
     - name: Generate manifests
       run: |
         mkdir -p output
-        helm template ./deploy --namespace ocm-system --set "manager.image.tag=${{ env.RELEASE_VERSION }}" --include-crds > ./output/install.yaml
+        helm template ./deploy --namespace ocm-system --set "manager.image.tag=${RELEASE_VERSION}" --include-crds > ./output/install.yaml
     - name: Setup Syft
       uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
     - name: Setup Cosign
@@ -159,10 +152,13 @@ jobs:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         GORELEASER_CURRENT_TAG: ${{ env.RELEASE_VERSION }}
     - name: Build and release the helm charts
+      env:
+        REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        REPOSITORY_NAME: ${{ github.event.repository.name }}
       run: |
-        helm registry login ghcr.io -u open-component-model -p ${{ secrets.GITHUB_TOKEN }}
-        helm package --version ${{ env.RELEASE_VERSION }} --app-version ${{ env.RELEASE_VERSION }} ./deploy
-        helm push ${{ github.event.repository.name }}-${{ env.RELEASE_VERSION }}.tgz oci://ghcr.io/open-component-model/helm
+        echo "${REGISTRY_TOKEN}" | helm registry login ghcr.io -u open-component-model --password-stdin
+        helm package --version "${RELEASE_VERSION}" --app-version "${RELEASE_VERSION}" ./deploy
+        helm push "${REPOSITORY_NAME}-${RELEASE_VERSION}.tgz" oci://ghcr.io/open-component-model/helm
     - name: Push OCM Components
       env:
         GITHUBORG: ${{ github.repository_owner }}
