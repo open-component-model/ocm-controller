@@ -20,6 +20,16 @@ updates:
     groups:
       go:
         update-types:  ["minor","patch"]
+    ignore:
+      # TODO: remove once controller-runtime supports Kubernetes 1.38 (k8s.io v0.38)
+      - dependency-name: "k8s.io/api"
+        versions: [">= 0.38.0"]
+      - dependency-name: "k8s.io/apiextensions-apiserver"
+        versions: [">= 0.38.0"]
+      - dependency-name: "k8s.io/apimachinery"
+        versions: [">= 0.38.0"]
+      - dependency-name: "k8s.io/client-go"
+        versions: [">= 0.38.0"]
     schedule:
       interval: "weekly"
       day: "sunday"
