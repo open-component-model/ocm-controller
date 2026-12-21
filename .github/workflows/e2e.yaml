@@ -41,7 +41,7 @@ jobs:
         uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376
         with:
           install_only: true
-      - uses: yokawasa/action-setup-kube-tools@f8b2f6cdd1eb8575530049beacfe5d04c0ea8944
+      - uses: yokawasa/action-setup-kube-tools@6b6802b7eab7589aa392b4eabc673f638f444ecf
         with:
           kustomize: '5.7.1'
           tilt: '0.36.3'
